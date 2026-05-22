@@ -1,0 +1,199 @@
+---
+title: "While-alive functions"
+author: "Maja Pohar Perme"
+date: "2026-05-22"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(survival)
+source("while alive functions.r")
+library(mets)
+data("hfactioncpx12")
+library(geeM)
+
+```
+
+## The methodology
+
+In studies of recurrent events, competing risks in the form of events that terminate the recurrent events process are ubiquitous. The resulting statistical challenge has triggered the development of a number of techniques to deal with competing risks in connection with recurrent events.
+
+The paper 'A study of the patient weighted while alive estimand for recurrent events with competing risks' (Pohar Perme, Ravn and Kragh Andersen) focuses on the patient weighted while-alive estimator. We explain here the code needed to use the described methodology.
+
+
+## The data format
+
+We are using the same data format as the WA.recurrent function in R package mets (Holst, Scheike)
+
+The data should be in long format, with several rows per individual, one for each event (or censoring).
+Each row has a start and a stop time and an event/death/censoring indicator (what happened at the stop time). ID identificator is also necessary. 
+
+Additionally, my function requires the correct naming of the columns.
+
+\begin{center}
+\begin{tabular}{ll}
+\hline
+    Variable name&Description\\
+\hline
+    id& Individual identifier \\
+    start& The starting time of an interval\\
+    stop&The end time of an interval\\
+    status& 0=censoring, 1 and 2 are event and death\\
+    \hline
+\end{tabular}
+\end{center}
+
+## Estimate $\rho(t)$ and $R_i(t)$
+
+Two functions are available:
+
+- WA_recurrent: function in package mets.  It estimates $\rho(t)$ with respect to treatment (a factor variable with at least two levels). It estimates also the variance. It only works for times beyond the first event time in both groups. 
+- rho_estim: a new function. It estimates $R_i(t)$ for each individual and $\rho(t)$ for the whole group. Can estimate at several time points at once. No variance. (works with matrices, so large data or many time points could be an issue). It does not report values at time=0
+
+The function rho_estim has the following arguments
+
+
+\begin{center}
+\begin{tabular}{lll}
+\hline
+    Argument&Description&Default\\
+\hline
+    data& the dataset to be used & NULL\\
+    times& A vector of the time points at which $R_i(t)$ should be evaluated & all unique stop times\\
+    indiv&FALSE: $\rho(t)$, TRUE: get $R_i(t)$ and $w_i(t)$ for each $i$& FALSE\\
+    death.code& 1 or 2, the code for death & 2\\
+    \hline
+\end{tabular}
+\end{center}
+
+
+```{r basics}
+dta <- hfactioncpx12
+names(dta)[c(2,3)] <- c("start","stop")
+
+#The function in mets - requires at least two groups (treatment, must be a factor variable)
+dd <- WA_recurrent(Event(start,stop,status)~treatment+cluster(id),dta,time=2,death.code=2)
+summary(dd)$meanpt$coefmat
+
+#Using the function in mets - overall value with confidence intervals (slow)
+dd <- rho_estim_WA(dta,times=c(0.5,1,2),death.code=2)
+dd
+
+
+#my functions give just the estimate (no variance) - separately for each treatment group (faster)
+dd1 <- rho_estim(dta[dta$treatment==1,],times=2,death.code=2)
+dd0 <- rho_estim(dta[dta$treatment==0,],times=2,death.code=2)
+c(dd1,dd0)
+```
+
+
+The function rho_estim can estimate $\rho(t)$ at several time points at once. The vertical line denotes the values evaluated above.
+The output is a data frame with two columns: times and $\rho$ values
+
+```{r means}
+times <- seq(0,5,by=0.1) #the times will be trimmed by 0 and max time
+dd1 <- rho_estim(dta[dta$treatment==1,],times=times)
+dd0 <- rho_estim(dta[dta$treatment==0,],times=times)
+
+
+plot(dd1$times,dd1$rhom,type="l",ylim=c(0,2),xlab="Time",ylab="rho(t)")
+lines(dd0$times,dd0$rhom,type="l",col=2)
+legend("bottomright",fill=c(1,2),legend=c("Treat 1","Treat 0"))
+abline(v=2)
+
+```
+
+One can also estimate individual values at any time. In this case, the IPCW weights are reported as well.
+In this case, the output will be a list with vectors of IDs and times and two matrices - for rho and weights (rows=ids, columns=times).
+
+```{r indiv}
+times <- seq(0,5,by=0.2) #the times will be trimmed by 0 and max time
+dd1 <- rho_estim(dta[dta$treatment==1,],times=times,indiv=T)
+dd0 <- rho_estim(dta[dta$treatment==0,],times=times,indiv=T)
+dd1$rho[1:6,1:6]
+
+
+#the group estimator is a weighted average. Calculate it at time=2 (to compare with results above)
+apply(dd1$rho*dd1$weight,2,mean)[dd1$times==2]
+```
+## Regression with $R_i(t)$ as the outcome
+
+Two options:
+- Use only those still at risk, weigh them appropriately
+- Use pseudo-observations
+
+```{r regready}
+ddr <- rho_estim(dta,times=2,indiv=T)  #Calculate rhoi and Weights
+ddp <- rho_pestim(dta,times=2)         #Calculate pseudo-observations
+
+
+#Check that on average, we get very similar values
+mean(ddr$rho*ddr$weight)
+mean(ddp$pseu)
+
+```
+### Regression at one time-point
+
+
+Merge the $R_i$ values and pseudo-observations with covariates and fit.
+Fitting is done with geeM package, which allows also for specifying any desired link function (log link is already included, we've added the sqrt function). We compare the fit with log link and with sqrt link.
+
+```{r regdo}
+newdta <-   dta %>% group_by(id) %>%  summarise(id=id[1],treatment=(treatment)[1])
+
+ddr_temp <- data.frame(id=ddr$id, rhoi=ddr$rho, weight=ddr$weight)
+newdta <- merge(newdta,ddr_temp,by="id")
+ddp_temp <- data.frame(id=ddp$id, pseu=ddp$pseu[,1])
+newdta <- merge(newdta,ddp_temp,by="id")
+
+fit_ps_sqrt <- geem(pseu~treatment ,data=newdta, family = gaussian("sqrt"), init.alpha = c(1, 1))
+fit_wt_sqrt <- geem(rhoi~treatment ,data=newdta, family = gaussian("sqrt"), init.alpha = c(1, 1),weights=weight)
+
+summary(fit_ps_sqrt)
+summary(fit_wt_sqrt)
+
+
+fit_ps_log <- geem(pseu~treatment ,data=newdta, family = gaussian("log"), init.alpha = c(1, 1))
+fit_wt_log <- geem(rhoi~treatment ,data=newdta, family = gaussian("log"), init.alpha = c(1, 1),weights=weight)
+
+summary(fit_ps_log)
+summary(fit_wt_log)
+
+```
+ 
+### Regression on several time points
+
+We use several time points: times 1, 2, 3 and 4. We get a matrix of values ($\rho$, weights, pseudo-observations).  We have to put everything in long format, add times and ids.
+
+```{r regdo4}
+ddr <- rho_estim(dta,times=1:4,indiv=T)  #Calculate rhoi and Weights
+ddp <- rho_pestim(dta,times=1:4)         #Calculate pseudo-observations
+
+newdta <-   dta %>% group_by(id) %>%  summarise(id=id[1],treatment=(treatment)[1])
+
+nt <- 4 #number of distinct time points
+ddr_temp <- data.frame(id=rep(ddr$id,nt),rhoi=as.vector(ddr$rho),weight=as.vector(ddr$weight),time=rep(ddr$times,each=nrow(ddr$rho)))
+newdta <- merge(newdta,ddr_temp,by="id")
+ddp_temp <- data.frame(id=ddp$id, pseu=as.vector(ddp$pseu),time=rep(ddr$times,each=nrow(ddr$rho)))
+newdta <- merge(newdta,ddp_temp,by=c("id","time"))
+newdta <- newdta[order(newdta$id,newdta$time),]                 
+
+
+#first check that results at one time point are as before
+fit_ps_sqrt <- geem(pseu~treatment ,data=newdta[newdta$time==2,], family = gaussian("sqrt"), init.alpha = c(1, 1))
+fit_wt_sqrt <- geem(rhoi~treatment ,data=newdta[newdta$time==2,], family = gaussian("sqrt"), init.alpha = c(1, 1),weights=weight)
+
+summary(fit_ps_sqrt)
+summary(fit_wt_sqrt)
+
+#now fit at all 4 time points simultaneously (dependence is ignored here, this should be studied further)
+
+fit_ps_sqrt <- geem(pseu~treatment +factor(time),id=id,data=newdta, family = gaussian("sqrt"), init.alpha = c(1, 1))
+fit_wt_sqrt <- geem(rhoi~treatment +factor(time),id=id,data=newdta, family = gaussian("sqrt"), init.alpha = c(1, 1),weights=weight)
+
+```
+
